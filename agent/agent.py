@@ -1,8 +1,14 @@
 """
 agent.py — ReAct agent setup & structured-output variant.
+
+LLM classes used:
+  OllamaLLM   — text completion, used for the ReAct loop
+  ChatOllama  — chat/instruction model, required for structured output
+  ChatOpenAI  — OpenAI chat model (opt-in via USE_OPENAI=1)
 """
 
 import os
+import json
 from pydantic import BaseModel, Field
 from langchain_core.prompts import PromptTemplate
 from langchain_openai import ChatOpenAI
@@ -30,20 +36,21 @@ class ResearchReport(BaseModel):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# LLM factory — Ollama is default, OpenAI is opt-in via USE_OPENAI=1
+# LLM factories
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _build_llm(temperature: float = 0):
     """
-    Return an OllamaLLM or ChatOpenAI instance.
+    OllamaLLM (text completion) — used for the ReAct loop.
+    Not suitable for structured output; use _build_chat_llm() for that.
 
     .env options
     ------------
-    OLLAMA_MODEL=mistral:7b     which local model to load (default: mistral:7b)
-    OLLAMA_BASE_URL=...         Ollama server address (default: localhost:11434)
-    USE_OPENAI=1                opt-in to OpenAI instead of Ollama
-    OPENAI_API_KEY=sk-...       only needed when USE_OPENAI=1
-    OPENAI_MODEL=gpt-4o-mini    only needed when USE_OPENAI=1
+    OLLAMA_MODEL=llama3          local model (default: mistral:7b)
+    OLLAMA_BASE_URL=...          Ollama address (default: localhost:11434)
+    USE_OPENAI=1                 opt-in to OpenAI
+    OPENAI_API_KEY=sk-...        required when USE_OPENAI=1
+    OPENAI_MODEL=gpt-4o-mini     optional, default gpt-4o-mini
     """
     use_openai = os.getenv("USE_OPENAI", "0").strip() == "1"
 
@@ -52,22 +59,42 @@ def _build_llm(temperature: float = 0):
         print(f"[agent] Using OpenAI model: {model}")
         return ChatOpenAI(model=model, temperature=temperature)
 
-    # Default — local Ollama (uses langchain-ollama, not deprecated langchain-community)
     try:
         from langchain_ollama import OllamaLLM
     except ImportError:
-        raise ImportError(
-            "langchain-ollama is required.\n"
-            "Run:  pip install langchain-ollama"
-        )
+        raise ImportError("Run:  pip install langchain-ollama")
+
     model = os.getenv("OLLAMA_MODEL", "mistral:7b")
     base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
     print(f"[agent] Using LOCAL Ollama model: {model}  ({base_url})")
     return OllamaLLM(model=model, base_url=base_url, temperature=temperature)
 
 
+def _build_chat_llm(temperature: float = 0):
+    """
+    ChatOllama (chat/instruct model) — required for structured output.
+    with_structured_output() only works on chat models, not text completers.
+    """
+    use_openai = os.getenv("USE_OPENAI", "0").strip() == "1"
+
+    if use_openai:
+        model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+        print(f"[agent] Using OpenAI model: {model}")
+        return ChatOpenAI(model=model, temperature=temperature)
+
+    try:
+        from langchain_ollama import ChatOllama
+    except ImportError:
+        raise ImportError("Run:  pip install langchain-ollama")
+
+    model = os.getenv("OLLAMA_MODEL", "mistral:7b")
+    base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+    print(f"[agent] Using LOCAL ChatOllama model: {model}  ({base_url})")
+    return ChatOllama(model=model, base_url=base_url, temperature=temperature)
+
+
 # ─────────────────────────────────────────────────────────────────────────────
-# Project 1.1 + 1.3 — ReAct agent with multi-tool support
+# Project 1.1 + 1.3 — ReAct agent
 # ─────────────────────────────────────────────────────────────────────────────
 
 def build_react_agent(
@@ -75,6 +102,7 @@ def build_react_agent(
     verbose: bool = True,
     max_iterations: int = 8,
 ) -> AgentExecutor:
+    """Build and return an AgentExecutor running the ReAct loop."""
     llm = _build_llm(temperature)
     tools = get_all_tools()
     prompt = PromptTemplate.from_template(REACT_TEMPLATE)
@@ -99,13 +127,73 @@ def build_react_agent(
 # ─────────────────────────────────────────────────────────────────────────────
 
 def build_structured_agent():
-    """LLM chain that always returns a typed ResearchReport object."""
-    llm = _build_llm(temperature=0)
-    return llm.with_structured_output(ResearchReport)
+    """
+    Returns a chain that produces a typed ResearchReport object.
+
+    Routing logic:
+      - OpenAI (USE_OPENAI=1) uses with_structured_output() natively.
+      - Ollama skips it entirely — llama3/mistral do not support the
+        Ollama tools API that with_structured_output() requires.
+        Instead we use prompt-based JSON parsing via _ManualStructuredChain.
+    """
+    use_openai = os.getenv("USE_OPENAI", "0").strip() == "1"
+    llm = _build_chat_llm(temperature=0)
+
+    if use_openai:
+        return llm.with_structured_output(ResearchReport)
+
+    # Ollama path — bypass with_structured_output entirely
+    return _ManualStructuredChain(llm)
 
 
-if __name__ == "__main__":
-    executor = build_react_agent(verbose=True)
-    result = executor.invoke({"input": "What is today's date and what is 20% ROI on $5000?"})
-    print("\n=== FINAL ANSWER ===")
-    print(result["output"])
+class _ManualStructuredChain:
+    """
+    Fallback structured output for models that don't support JSON mode.
+    Prompts the LLM to return a specific JSON shape, then parses it.
+    This teaches an important lesson: structured output = prompt engineering
+    when the model doesn't have native support.
+    """
+
+    SCHEMA_PROMPT = """\
+You are a research analyst. Respond ONLY with a valid JSON object — no markdown, 
+no explanation, no code fences. Use exactly this structure:
+
+{{
+  "title": "concise report title",
+  "summary": "2-3 sentence executive summary",
+  "key_findings": ["finding 1", "finding 2", "finding 3"],
+  "sources": ["source or URL 1", "source or URL 2"]
+}}
+
+Topic: {topic}
+JSON:"""
+
+    def __init__(self, llm):
+        self.llm = llm
+
+    def invoke(self, topic: str) -> ResearchReport:
+        prompt = self.SCHEMA_PROMPT.format(topic=topic)
+        response = self.llm.invoke(prompt)
+
+        # ChatOllama returns an AIMessage object; extract the text content
+        raw = response.content if hasattr(response, "content") else str(response)
+
+        # Strip markdown code fences if the model added them anyway
+        raw = raw.strip()
+        if raw.startswith("```"):
+            raw = raw.split("```")[1]
+            if raw.startswith("json"):
+                raw = raw[4:]
+        raw = raw.strip()
+
+        try:
+            data = json.loads(raw)
+            return ResearchReport(**data)
+        except Exception as e:
+            # Return a best-effort report rather than crashing
+            return ResearchReport(
+                title="Parse Error",
+                summary=f"Could not parse model output as JSON: {e}",
+                key_findings=[raw[:500]],
+                sources=[],
+            )
